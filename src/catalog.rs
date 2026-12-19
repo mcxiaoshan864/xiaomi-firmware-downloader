@@ -27,7 +27,7 @@ pub struct Rom {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RomKey {
     pub version: String,
     pub region: String,

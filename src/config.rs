@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub download_dir: String,
     pub connections: usize,
+    #[serde(default)]
+    pub limit_mib: u64,
     pub max_tasks: usize,
     /// 走 Windows 系统代理（Clash / v2ray 等），默认关闭
     #[serde(default)]
@@ -20,6 +22,7 @@ impl Default for Settings {
             download_dir: default_download_dir(),
             connections: 32,
             max_tasks: 2,
+            limit_mib: 0,
             use_system_proxy: false,
         }
     }

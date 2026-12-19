@@ -6,6 +6,7 @@ mod config;
 mod download;
 mod logger;
 mod net;
+mod queue;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +24,40 @@ const CARD: Color = Color::argb(26, 255, 255, 255);
 const SHADE: Color = Color::argb(140, 0, 0, 0);
 const MUTED: Color = Color::argb(170, 255, 255, 255);
 
+struct Stats {
+    started: Instant,
+    sample: Instant,
+    previous: u64,
+    speed: f64,
+    peak: f64,
+    average: f64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { started: now, sample: now, previous: 0, speed: 0., peak: 0., average: 0. }
+    }
+}
+
+impl Stats {
+    fn update(&mut self, received: u64, now: Instant) {
+        let elapsed = now.duration_since(self.sample).as_secs_f64();
+        if elapsed < 0.2 { return; }
+        self.speed = received.saturating_sub(self.previous) as f64 / elapsed;
+        self.peak = self.peak.max(self.speed);
+        self.average = received as f64 / now.duration_since(self.started).as_secs_f64();
+        self.previous = received;
+        self.sample = now;
+    }
+
+    fn eta(&self, done: u64, total: u64) -> String {
+        if done >= total || self.speed < 1. { return "—".into(); }
+        let seconds = ((total - done) as f64 / self.speed).ceil() as u64;
+        format!("{}:{:02}:{:02}",seconds / 3600,seconds / 60 % 60,seconds % 60)
+    }
+}
+
 struct TaskItem {
     id: u64,
     title: String,
@@ -34,9 +69,8 @@ struct TaskItem {
     folder: PathBuf,
     dest: Option<PathBuf>,
     progress: Arc<Progress>,
-    speed: f64,
-    last_done: u64,
-    last_seen: Instant,
+    stats: Stats,
+    created: u64,
     state: TaskState,
     handle: Option<ComponentTask>,
 }
@@ -97,6 +131,8 @@ struct AppState {
     branch_options: Vec<String>,
 
     tasks: Vec<TaskItem>,
+    queue_error: Option<String>,
+    queue_lock: Option<std::fs::File>,
     next_id: u64,
     settings: Settings,
     show_settings: bool,
@@ -147,6 +183,8 @@ enum Msg {
     SetConns(Option<f64>),
     SetMaxTasks(Option<f64>),
     SetProxy(bool),
+    GlobalLimit(Option<f64>),
+    TaskLimit(u64, Option<f64>),
     CloseChangelog,
 }
 
@@ -184,6 +222,17 @@ fn same_target(left: &std::path::Path, right: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_exclude_preexisting_bytes_and_hide_stalled_eta() {
+        let mut stats = Stats::default();
+        stats.update(100, stats.started + Duration::from_secs(1));
+        assert_eq!(stats.eta(900, 1000), "0:00:01");
+        stats.update(100, stats.started + Duration::from_secs(2));
+        assert_eq!(stats.peak, 100.);
+        assert_eq!(stats.average, 50.);
+        assert_eq!(stats.eta(900,1000), "—");
+    }
 
     #[test]
     fn pausing_and_cancelling_hold_the_slot_until_the_worker_exits() {
@@ -293,8 +342,8 @@ impl AppState {
             let (id, urls, md5) = (task.id, task.urls.clone(), task.md5.clone());
             task.progress.paused.store(false, Ordering::Relaxed);
             task.progress.cancel.store(false, Ordering::Relaxed);
-            task.last_done = task.progress.done.load(Ordering::Relaxed);
-            task.last_seen = Instant::now();
+            task.progress.received.store(0, Ordering::Relaxed);
+            task.stats = Stats::default();
             task.state = TaskState::Running;
             self.status = format!("正在下载：{}", task.title);
             let progress = Arc::clone(&task.progress);
@@ -303,6 +352,13 @@ impl AppState {
                 Msg::TaskDone(id, download::run(urls, dest, conns, md5, progress))
             }));
             active += 1;
+        }
+        self.persist();
+    }
+
+    fn persist(&mut self) {
+        if self.queue_lock.is_some() {
+            self.queue_error = queue::save(&self.tasks).err();
         }
     }
 
@@ -370,7 +426,7 @@ impl AppState {
         self.next_id += 1;
         self.tasks.push(TaskItem {
             id,
-            title: format!("{} · {} · {}", rom.version, rom.region, rom.method),
+            title: format!("{} · {} · {} · {}", device.base, rom.version, rom.region, rom.method),
             device: device.base.clone(),
             package,
             urls: Vec::new(),
@@ -379,9 +435,8 @@ impl AppState {
             folder,
             dest: None,
             progress: Progress::new(),
-            speed: 0.0,
-            last_done: 0,
-            last_seen: Instant::now(),
+            stats: Stats::default(),
+            created: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
             state: TaskState::Resolving,
             handle: None,
         });
@@ -499,18 +554,26 @@ impl AppState {
                     TextBlock::new().text(phase).font_size(12.0),
                 )),
             ProgressBar::new().maximum(100.0).value(percent.min(100.0)),
+            TextBlock::new().font_size(12.0).text(format!(
+                "本次平均 {:.1} MiB/s · 峰值 {:.1} MiB/s · 剩余 {} · {}",
+                task.stats.average / 1048576., task.stats.peak / 1048576.,
+                task.stats.eta(done, total), task.progress.host()
+            )),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
                 .children((
                     TextBlock::new().text(format!(
-                        "{:.1}% · {:.1} MB/s · {} / {} · {}",
+                        "{:.1}% · {:.1} MiB/s · {} / {}",
                         percent,
-                        task.speed / 1024.0 / 1024.0,
+                        task.stats.speed / 1024.0 / 1024.0,
                         human(done),
                         human(total),
-                        task.progress.host()
                     )),
+                    TextBlock::new().text("限速 MiB/s"),
+                    NumberBox::new().width(120.0).minimum(0.0).maximum(10240.0)
+                        .value(task.progress.limit.get() as f64)
+                        .on_value_changed(context.callback(move |v| Msg::TaskLimit(id, v))),
                     toggle,
                     cancel,
                     open,
@@ -541,6 +604,11 @@ impl Component for AppState {
             Msg::Tick
         });
         let settings = config::load();
+        download::global_limit(settings.limit_mib);
+        let (tasks, queue_lock, queue_error) = match queue::load() {
+            Ok((lock, tasks)) => (tasks, Some(lock), None),
+            Err(e) => (Vec::new(), None, Some(format!("本次不保存队列 · {e}"))),
+        };
         net::configure(if settings.use_system_proxy {
             net::system_proxy()
         } else {
@@ -564,8 +632,10 @@ impl Component for AppState {
             version_query: String::new(),
             region_options: Vec::new(),
             branch_options: Vec::new(),
-            tasks: Vec::new(),
-            next_id: 1,
+            next_id: tasks.len() as u64 + 1,
+            tasks,
+            queue_error,
+            queue_lock,
             draft: settings.clone(),
             settings,
             show_settings: false,
@@ -766,15 +836,9 @@ impl Component for AppState {
                 }
                 for task in self.tasks.iter_mut() {
                     if task.state.active() {
-                        let done = task.progress.done.load(Ordering::Relaxed);
-                        let elapsed = task.last_seen.elapsed().as_secs_f64();
-                        if elapsed > 0.2 {
-                            task.speed = done.saturating_sub(task.last_done) as f64 / elapsed;
-                            task.last_done = done;
-                            task.last_seen = Instant::now();
-                        }
+                        task.stats.update(task.progress.received.load(Ordering::Relaxed), Instant::now());
                     } else {
-                        task.speed = 0.0;
+                        task.stats.speed = 0.;
                     }
                 }
             }
@@ -788,6 +852,7 @@ impl Component for AppState {
                         task.progress.paused.store(true, Ordering::Relaxed);
                         self.status = format!("正在暂停：{}", task.title);
                     }
+                    TaskState::Paused if task.urls.is_empty() => self.resolve_task(id, context),
                     TaskState::Paused => {
                         task.state = TaskState::Queued;
                         self.status = format!("已重新加入队列：{}", task.title);
@@ -806,6 +871,7 @@ impl Component for AppState {
                     let has_partial = task.state == TaskState::Paused
                         || task.progress.total.load(Ordering::Relaxed) > 0;
                     match task.state {
+                        TaskState::Paused if task.dest.is_none() => task.state = TaskState::Cancelled,
                         TaskState::Paused | TaskState::Queued if has_partial => {
                             if let Some(dest) = task.dest.clone() {
                                 task.state = TaskState::Cancelling;
@@ -848,6 +914,8 @@ impl Component for AppState {
                         Ok(Outcome::Cancelled) => (TaskState::Cancelled, format!("已取消：{}", task.title)),
                         Err(err) => (TaskState::Failed(err.clone()), format!("下载失败：{err}")),
                     };
+                    task.stats.update(task.progress.received.load(Ordering::Relaxed), Instant::now());
+                    task.stats.speed = 0.;
                     task.state = state;
                     task.handle = None;
                     logln!("{text}");
@@ -913,6 +981,7 @@ impl Component for AppState {
                         return;
                     }
                     self.settings = self.draft.clone();
+                    download::global_limit(self.settings.limit_mib);
                     self.apply_proxy();
                     self.start_pending(context);
                 }
@@ -929,6 +998,17 @@ impl Component for AppState {
                     self.draft.max_tasks = value as usize;
                 }
             }
+            Msg::GlobalLimit(Some(v)) => self.draft.limit_mib = v.round().clamp(0.,10240.) as u64,
+            Msg::TaskLimit(id, Some(v)) => {
+                if let Some(task) = self.tasks.iter().find(|t| t.id == id) {
+                    let limit = v.round().clamp(0.,10240.) as u64;
+                    if task.progress.limit.get() != limit {
+                        task.progress.limit.set(limit);
+                        self.persist();
+                    }
+                }
+            }
+            Msg::TaskLimit(_, None) | Msg::GlobalLimit(None) => {}
             Msg::SetProxy(enabled) => self.draft.use_system_proxy = enabled,
             Msg::CloseChangelog => self.changelog = None,
         }
@@ -1182,7 +1262,7 @@ impl Component for AppState {
             .row_spacing(6.0)
             .children((
                 TextBlock::new()
-                    .text("下载任务")
+                    .text(self.queue_error.as_deref().unwrap_or("下载任务 · 限速填 0 表示不限速"))
                     .font_size(16.0)
                     .grid_row(0),
                 Border::new()
@@ -1272,7 +1352,7 @@ impl AppState {
             TextBox::new()
                 .text(self.draft.download_dir.clone())
                 .on_text_changed(context.callback(Msg::SetDir)),
-            TextBlock::new().text("每个任务的连接数（1–64）"),
+            TextBlock::new().text("每个任务的连接数上限（1–64）"),
             NumberBox::new()
                 .value(self.draft.connections as f64)
                 .minimum(1.0)
@@ -1284,6 +1364,12 @@ impl AppState {
                 .minimum(1.0)
                 .maximum(5.0)
                 .on_value_changed(context.callback(Msg::SetMaxTasks)),
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                TextBlock::new().text("全局限速 MiB/s（0 不限速）"),
+                NumberBox::new().width(140.0).minimum(0.0).maximum(10240.0)
+                    .value(self.draft.limit_mib as f64)
+                    .on_value_changed(context.callback(Msg::GlobalLimit)),
+            )),
             CheckBox::new()
                 .is_checked(self.draft.use_system_proxy)
                 .on_is_checked_changed(context.callback(Msg::SetProxy))
