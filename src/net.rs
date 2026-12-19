@@ -192,9 +192,10 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     resp.text().map_err(|e| e.to_string())
 }
 
-pub fn fetch_tracker(path: &str) -> Result<String, String> {
+pub fn fetch_tracker(path: &str, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
     let mut last = String::from("没有可用的数据源");
     for mirror in TRACKER_MIRRORS {
+        if cancelled() { return Err("已取消".into()); }
         let url = format!("{mirror}{path}");
         match fetch_text(&url) {
             Ok(text) if text.len() > 32 => return Ok(text),

@@ -51,8 +51,14 @@ pub fn load() -> Settings {
         .unwrap_or_default()
 }
 
-pub fn save(settings: &Settings) {
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(config_path(), text);
-    }
+pub fn save(settings: &Settings) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let path = config_path();
+    let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("无法保存 {}：{e}", path.display())
+        })
 }

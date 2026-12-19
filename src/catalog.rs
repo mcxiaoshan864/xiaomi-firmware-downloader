@@ -1,7 +1,9 @@
 //! 机型 / 版本 / 历史版本解析（数据来自 XiaomiFirmwareUpdater 追踪库）。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::SystemTime;
+use crate::cache::{self, Mode};
 
 use crate::net;
 
@@ -11,7 +13,7 @@ pub struct Device {
     pub name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rom {
     pub version: String,
     pub region: String,
@@ -75,6 +77,9 @@ pub fn merge_roms(roms: &mut Vec<Rom>, extra: Vec<Rom>) {
 }
 
 pub struct Catalog {
+    pub updated: SystemTime,
+    pub expired: bool,
+    pub warnings: Vec<String>,
     pub devices: Vec<Device>,
     pub roms: HashMap<String, Vec<Rom>>,
 }
@@ -291,7 +296,8 @@ pub fn parse_rss(text: &str) -> Vec<Rom> {
             continue;
         }
 
-        let cleaned = strip_tags(&description);
+        // Tracker wraps field labels in <b>. Keep the following value on the same line.
+        let cleaned = strip_tags(&description.replace("</b>", "").replace("</strong>", ""));
         let mut fields: HashMap<String, String> = HashMap::new();
         let mut changelog: Vec<String> = Vec::new();
         let mut in_changelog = false;
@@ -365,37 +371,37 @@ pub fn parse_rss(text: &str) -> Vec<Rom> {
     roms
 }
 
-fn cache_dir() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap_or_default();
-    path.pop();
-    path.push("cache");
-    path
+fn devices(text: &str) -> Option<HashMap<String, String>> {
+    let names = parse_devices(text);
+    (!names.is_empty()).then_some(names)
 }
 
-/// 先读本地缓存，缓存没有再去拉取；拉取成功写回缓存（断网也能用）
-fn cached(remote: &str) -> String {
-    let file = cache_dir().join(remote.replace('/', "_"));
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        if text.len() > 32 {
-            return text;
-        }
-    }
-    let text = net::fetch_tracker(remote).unwrap_or_default();
-    if text.len() > 32 {
-        let _ = std::fs::create_dir_all(cache_dir());
-        let _ = std::fs::write(&file, &text);
-    }
-    text
+fn latest(text: &str) -> Option<Vec<(String, String, Rom)>> {
+    let mut entries = parse_latest(text);
+    entries.retain(|(code, _, rom)| {
+        valid_code(code) && !base_codename(code).is_empty() && !rom.version.is_empty()
+            && net::firmware_url(&rom.url).is_some()
+    });
+    (!entries.is_empty()).then_some(entries)
 }
 
-pub fn load() -> Result<Catalog, String> {
-    let devices_text = cached("data/devices.yml");
-    let latest_text = cached("data/latest.yml");
-    if devices_text.is_empty() || latest_text.is_empty() {
-        return Err("无法获取固件目录，请检查网络".into());
-    }
-    let names = parse_devices(&devices_text);
-    let entries = parse_latest(&latest_text);
+fn valid_code(code: &str) -> bool {
+    !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn load(mode: Mode) -> Result<Catalog, String> {
+    let dir = cache::dir();
+    let names = cache::read(&dir.join("data_devices.yml"), cache::DEVICES, mode, devices,
+        || net::fetch_tracker("data/devices.yml", &|| false), &|| false)
+        .map_err(|e| format!("机型列表：{e}"))?;
+    let entries = cache::read(&dir.join("data_latest.yml"), cache::LATEST, mode, latest,
+        || net::fetch_tracker("data/latest.yml", &|| false), &|| false)
+        .map_err(|e| format!("最新固件：{e}"))?;
+    let updated = entries.updated;
+    let expired = names.expired || entries.expired;
+    let warnings = [names.warning, entries.warning].into_iter().flatten().collect();
+    let names = names.value;
+    let entries = entries.value;
 
     let mut by_base: HashMap<String, Vec<Rom>> = HashMap::new();
     let mut display: HashMap<String, String> = HashMap::new();
@@ -427,15 +433,73 @@ pub fn load() -> Result<Catalog, String> {
         merge_roms(roms, Vec::new());
     }
 
-    Ok(Catalog { devices, roms: by_base })
+    Ok(Catalog { devices, roms: by_base, updated, expired, warnings })
 }
 
-pub fn load_history(base: &str) -> Vec<Rom> {
-    let text = cached(&format!("rss/{base}.xml"));
-    if text.is_empty() {
-        return Vec::new();
+#[derive(Clone, Copy)]
+pub enum Source { Rss, XiaomiRom }
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self { Self::Rss => "RSS", Self::XiaomiRom => "XiaomiROM" }
     }
-    parse_rss(&text)
+}
+
+fn rss(text: &str) -> Option<Vec<Rom>> {
+    if !text.contains("<rss") || !text.contains("</rss>") || !text.contains("</channel>") {
+        return None;
+    }
+    let mut rows = parse_rss(text);
+    rows.retain(|r| !r.version.is_empty() && net::firmware_url(&r.url).is_some());
+    (!rows.is_empty() || !text.contains("<item")).then_some(rows)
+}
+
+// Keep the concurrency bound across rapid device switches, including in-flight requests.
+static RSS_GATE: Mutex<()> = Mutex::new(());
+static ROM_GATE: Mutex<()> = Mutex::new(());
+
+pub fn history(base: &str, source: Source, mode: Mode, cancelled: &(dyn Fn() -> bool + Sync))
+    -> Result<cache::Entry<Vec<Rom>>, String>
+{
+    if cancelled() { return Err("已取消".into()); }
+    if !valid_code(base) { return Err("机型代号无效".into()); }
+    let dir = cache::dir();
+    match source {
+        Source::Rss => {
+            let _guard = RSS_GATE.lock().unwrap();
+            cache::read(&dir.join(format!("rss_{base}.xml")), cache::HISTORY, mode, rss,
+                || net::fetch_tracker(&format!("rss/{base}.xml"), cancelled), cancelled)
+        }
+        Source::XiaomiRom => {
+            let _guard = ROM_GATE.lock().unwrap();
+            let mut partial = Vec::new();
+            let result = cache::read(&dir.join(format!("xiaomirom_{base}.json")), cache::HISTORY, mode,
+                |text| serde_json::from_str::<Vec<Rom>>(text).ok().filter(|rows| {
+                    !rows.is_empty() && rows.iter().all(|rom| {
+                        !rom.version.is_empty() && rom.url.is_empty()
+                            && rom.detail.as_deref().is_none_or(|url| url.starts_with("https://xiaomirom.com/download/"))
+                    })
+                }),
+                || {
+                    let (rows, failed) = xiaomirom_history(base, cancelled)?;
+                    if failed > 0 {
+                        partial = rows;
+                        return Err(format!("{failed} 个地区加载失败"));
+                    }
+                    serde_json::to_string(&rows).map_err(|e| e.to_string())
+                }, cancelled);
+            if partial.is_empty() || cancelled() { return result; }
+            // Show successful pages without replacing a previously complete cache.
+            match result {
+                Ok(mut old) => {
+                    merge_roms(&mut old.value, partial);
+                    Ok(old)
+                }
+                Err(e) => Ok(cache::Entry { value: partial, updated: SystemTime::now(),
+                    expired: true, warning: Some(e) }),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- xiaomirom.com
@@ -571,11 +635,11 @@ fn parse_region_page(html: &str, page_url: &str) -> Vec<Rom> {
 
 /// 从 xiaomirom.com 抓取某个代号的全部历史版本（按地区页并发抓取）
 
-pub fn xiaomirom_history(base: &str) -> Vec<Rom> {
+fn xiaomirom_history(base: &str, cancelled: &(dyn Fn() -> bool + Sync))
+    -> Result<(Vec<Rom>, usize), String>
+{
     let hub = format!("https://xiaomirom.com/series/{base}/");
-    let Ok(html) = net::fetch_text(&hub) else {
-        return Vec::new();
-    };
+    let html = net::fetch_text(&hub)?;
     let re = regex::Regex::new(r#"href="?(https://xiaomirom\.com/rom/[^"\s>]+)"#).unwrap();
     let device_slug = format!("-{}-", base.to_ascii_lowercase());
     let mut pages: Vec<String> = re
@@ -588,25 +652,36 @@ pub fn xiaomirom_history(base: &str) -> Vec<Rom> {
         .collect();
     pages.sort();
     pages.dedup();
-    let pages_len = pages.len();
     if pages.is_empty() {
-        return Vec::new();
+        return Err("未找到可识别的地区页面".into());
     }
 
-    let mut handles = Vec::new();
-    for page in pages {
-        handles.push(std::thread::spawn(move || {
-            let html = net::fetch_text(&page).ok()?;
-            Some(parse_region_page(&html, &page))
-        }));
-    }
+    let queue = Mutex::new(pages.iter());
     let mut out = Vec::new();
-    for handle in handles {
-        if let Ok(Some(mut roms)) = handle.join() {
-            out.append(&mut roms);
+    let mut failed = 0;
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..pages.len().min(3) {
+            workers.push(scope.spawn(|| {
+                let mut rows = Vec::new();
+                let mut errors = 0;
+                while !cancelled() {
+                    let Some(page) = queue.lock().unwrap().next() else { break };
+                    match net::fetch_text(page).map(|html| parse_region_page(&html, page)) {
+                        Ok(items) if !items.is_empty() => rows.extend(items),
+                        _ => errors += 1,
+                    }
+                }
+                (rows, errors)
+            }));
         }
-    }
-    out
+        for worker in workers {
+            let (rows, errors) = worker.join().unwrap_or_else(|_| (Vec::new(), 1));
+            out.extend(rows);
+            failed += errors;
+        }
+    });
+    Ok((out, failed))
 }
 
 fn package_suffix(method: &str) -> Option<&'static str> {
@@ -662,6 +737,29 @@ pub fn resolve_download(detail: &str, key: &RomKey) -> Result<Vec<String>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_catalog_responses() {
+        assert!(devices("<html>unavailable</html>").is_none());
+        assert!(latest("- codename: venus\n  link: invalid\n  version: V1").is_none());
+        let body = "- codename: venus\n  link: https://cdnorg.d.miui.com/V1/venus.zip\n  version: V1\n  method: Recovery";
+        let entries = latest(body).unwrap();
+        assert_eq!(entries[0].2.method, "卡刷");
+        assert!(!valid_code("../venus"));
+    }
+
+    #[test]
+    fn distinguishes_empty_rss_from_broken_feed() {
+        assert!(rss("<rss><channel></channel></rss>").unwrap().is_empty());
+        assert!(rss("<rss><channel><item>broken</item></channel></rss>").is_none());
+        let feed = "<rss><channel><item><title>Fastboot</title><link>https://cdnorg.d.miui.com/venus.tgz</link><description>&lt;p&gt;&lt;b&gt;Device:&lt;/b&gt; Mi 11 China&lt;/p&gt;
+&lt;p&gt;&lt;b&gt;Version:&lt;/b&gt; V1 | 13.0&lt;/p&gt;</description></item></channel></rss>";
+        let rows = rss(feed).unwrap();
+        assert_eq!(rows[0].version, "V1");
+        assert_eq!(rows[0].region, "中国");
+        assert_eq!(rows[0].method, "线刷");
+    }
+
 
     #[test]
     fn selected_rom_keeps_its_identity_when_history_changes_order() {

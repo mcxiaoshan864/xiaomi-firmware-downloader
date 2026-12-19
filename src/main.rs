@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cache;
 mod catalog;
 mod config;
 mod download;
@@ -10,7 +11,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use cache::Mode;
 
 use catalog::{Device, Rom, RomKey};
 use config::Settings;
@@ -101,14 +103,26 @@ struct AppState {
     changelog: Option<(String, String)>,
     status: String,
     loading: bool,
-    _loads: Vec<ComponentTask>,
+    updated: Option<SystemTime>,
+    catalog_warning: String,
+    history_tasks: Vec<ComponentTask>,
+    history_rows: [Vec<Rom>; 2],
+    history_pending: usize,
+    history_errors: Vec<String>,
+    generation: u64,
+    draft: Settings,
+    settings_note: String,
     _tick: Option<ComponentTask>,
 }
 
 enum Msg {
-    Loaded(Result<catalog::Catalog, String>),
+    Loaded(Mode, Result<catalog::Catalog, String>),
+    Refresh,
+    ClearCache,
+    Cleared(Result<(), String>),
+    RetryHistory,
     SelectDevice(Option<usize>),
-    History(usize, Vec<Rom>),
+    History(u64, usize, catalog::Source, Result<cache::Entry<Vec<Rom>>, String>),
     SelectRom(Option<usize>, Option<RomKey>),
     Search(String),
     FilterCategory(Option<usize>),
@@ -292,14 +306,41 @@ impl AppState {
         }
     }
 
-    fn spawn_history(&mut self, index: usize, base: String, context: &ComponentContext<Self>) {
-        let rss_base = base.clone();
-        self._loads.push(context.spawn_background(move |_token| {
-            Msg::History(index, catalog::load_history(&rss_base))
-        }));
-        self._loads.push(context.spawn_background(move |_token| {
-            Msg::History(index, catalog::xiaomirom_history(&base))
-        }));
+    fn load_catalog(&mut self, mode: Mode, context: &ComponentContext<Self>) {
+        self.loading = true;
+        context.spawn_background(move |_| Msg::Loaded(mode, catalog::load(mode)));
+    }
+
+    fn stop_history(&mut self) {
+        self.generation += 1;
+        for task in self.history_tasks.drain(..) {
+            task.cancel();
+        }
+        self.history_pending = 0;
+        self.history_errors.clear();
+    }
+
+    fn spawn_history(&mut self, mode: Mode, context: &ComponentContext<Self>) {
+        self.stop_history();
+        let Some(index) = self.device_index else { return };
+        let generation = self.generation;
+        for (slot, source) in [catalog::Source::Rss, catalog::Source::XiaomiRom].into_iter().enumerate() {
+            let base = self.devices[index].base.clone();
+            self.history_pending += 1;
+            self.history_tasks.push(context.spawn_background(move |token| {
+                std::thread::sleep(Duration::from_millis(250));
+                let rows = catalog::history(&base, source, mode, &|| token.is_cancelled());
+                Msg::History(generation, slot, source, rows)
+            }));
+        }
+    }
+
+    fn combine_versions(&mut self) {
+        let Some(index) = self.device_index else { return };
+        self.roms = self.cached.get(&self.devices[index].base).cloned().unwrap_or_default();
+        catalog::merge_roms(&mut self.roms, self.history_rows.iter().flatten().cloned().collect());
+        self.refresh_options();
+        self.rebuild_roms();
     }
 
     fn queue_task(&mut self, context: &ComponentContext<Self>) {
@@ -495,10 +536,6 @@ impl Component for AppState {
     type Message = Msg;
 
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
-        let load = context.spawn_background(move |_token| match catalog::load() {
-            Ok(data) => Msg::Loaded(Ok(data)),
-            Err(err) => Msg::Loaded(Err(err)),
-        });
         let tick = context.spawn_background(|_token| {
             std::thread::sleep(Duration::from_millis(500));
             Msg::Tick
@@ -509,6 +546,7 @@ impl Component for AppState {
         } else {
             None
         });
+        context.spawn_background(|_| Msg::Loaded(Mode::Snapshot, catalog::load(Mode::Snapshot)));
         Self {
             devices: Vec::new(),
             cached: HashMap::new(),
@@ -528,19 +566,47 @@ impl Component for AppState {
             branch_options: Vec::new(),
             tasks: Vec::new(),
             next_id: 1,
+            draft: settings.clone(),
             settings,
             show_settings: false,
             changelog: None,
             status: "正在获取固件目录…".into(),
             loading: true,
-            _loads: vec![load],
+            updated: None,
+            catalog_warning: String::new(),
+            history_tasks: Vec::new(),
+            history_rows: Default::default(),
+            history_pending: 0,
+            history_errors: Vec::new(),
+            generation: 0,
+            settings_note: String::new(),
             _tick: Some(tick),
         }
     }
 
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
-            Msg::Loaded(Ok(data)) => {
+            Msg::Refresh if !self.loading => self.load_catalog(Mode::Force, context),
+            Msg::RetryHistory if self.history_pending == 0 => self.spawn_history(Mode::Force, context),
+            Msg::ClearCache if !self.loading => {
+                self.stop_history();
+                self.loading = true;
+                self.settings_note = "正在清理缓存…".into();
+                context.spawn_background(|_| Msg::Cleared(cache::clear(&cache::dir()).map_err(|e| e.to_string())));
+            }
+            Msg::Refresh | Msg::RetryHistory | Msg::ClearCache => {}
+            Msg::Cleared(result) => {
+                self.loading = false;
+                self.settings_note = match result {
+                    Ok(()) => "缓存已清除，当前列表保留。点击刷新可重新获取数据。".into(),
+                    Err(e) => format!("清理失败：{e}"),
+                };
+                self.status = self.settings_note.clone();
+            }
+            Msg::Loaded(mode, Ok(data)) => {
+                let previous = self.device_index.map(|i| self.devices[i].base.clone());
+                self.updated = Some(data.updated);
+                self.catalog_warning = data.warnings.join(" · ");
                 self.loading = false;
                 #[cfg(debug_assertions)]
                 if std::env::var("MIFW_SETTINGS").is_ok()
@@ -564,13 +630,29 @@ impl Component for AppState {
                 }
                 self.rebuild_devices();
                 self.status = format!("{} 款机型", self.devices.len());
-                if let Some(first) = self.device_view.first().copied() {
-                    self.device_index = Some(first);
-                    let base = self.devices[first].base.clone();
-                    self.roms = self.cached.get(&base).cloned().unwrap_or_default();
+                self.device_index = self.devices.iter().position(|d| Some(&d.base) == previous.as_ref());
+                let retained = self.device_index.is_some();
+                if !retained {
+                    self.stop_history();
+                    self.history_rows = Default::default();
+                    self.roms.clear();
+                    self.rom_key = None;
+                    self.region.clear();
+                    self.branch.clear();
+                    self.method.clear();
+                    self.version_query.clear();
                     self.refresh_options();
                     self.rebuild_roms();
-                    self.spawn_history(first, base.clone(), context);
+                    self.device_index = self.device_view.first().copied();
+                }
+                if mode == Mode::Snapshot && data.expired {
+                    self.load_catalog(Mode::Normal, context);
+                }
+                if self.device_index.is_some() {
+                    self.combine_versions();
+                    if !retained || mode == Mode::Force {
+                        self.spawn_history(if mode == Mode::Force { Mode::Force } else { Mode::Normal }, context);
+                    }
                     #[cfg(debug_assertions)]
                     if std::env::var("MIFW_AUTODL").is_ok() {
                         if let Some(position) = self.rom_view.first().copied() {
@@ -580,39 +662,46 @@ impl Component for AppState {
                     }
                 }
             }
-            Msg::Loaded(Err(err)) => {
+            Msg::Loaded(Mode::Snapshot, Err(_)) => self.load_catalog(Mode::Normal, context),
+            Msg::Loaded(mode, Err(err)) => {
                 self.loading = false;
-                self.status = format!("目录加载失败：{err}");
+                self.catalog_warning = format!("目录加载失败：{err}");
+                self.status = if self.devices.is_empty() { "请检查网络后刷新" } else { "已保留当前列表" }.into();
+                if mode == Mode::Force { self.spawn_history(Mode::Force, context); }
             }
             Msg::SelectDevice(position) => {
                 let target = position.and_then(|p| self.device_view.get(p).copied());
                 if target == self.device_index && !self.roms.is_empty() {
                     return;
                 }
+                self.stop_history();
+                self.history_rows = Default::default();
                 self.device_index = target;
                 self.rom_key = None;
                 self.roms.clear();
                 self.rom_view.clear();
-                let Some(index) = self.device_index else { return };
-                let device = self.devices[index].clone();
-                self.roms = self.cached.get(&device.base).cloned().unwrap_or_default();
                 self.region.clear();
                 self.method.clear();
                 self.branch.clear();
                 self.version_query.clear();
                 self.refresh_options();
-                self.rebuild_roms();
-                let load_index = index;
-                self.spawn_history(load_index, device.base.clone(), context);
+                self.combine_versions();
+                self.spawn_history(Mode::Normal, context);
             }
-            Msg::History(index, extra) => {
-                if self.device_index != Some(index) || extra.is_empty() {
-                    return;
+            Msg::History(generation, slot, source, result) => {
+                if generation != self.generation { return; }
+                self.history_pending -= 1;
+                let warning = match result {
+                    Ok(entry) => {
+                        self.history_rows[slot] = entry.value;
+                        self.combine_versions();
+                        entry.warning
+                    }
+                    Err(e) => Some(e),
+                };
+                if let Some(err) = warning {
+                    self.history_errors.push(format!("{}：{err}", source.label()));
                 }
-                catalog::merge_roms(&mut self.roms, extra);
-                self.refresh_options();
-                self.rebuild_roms();
-                self.status = format!("{} 个版本", self.roms.len());
             }
             Msg::SelectRom(device, key) => {
                 if self.device_index == device {
@@ -812,27 +901,35 @@ impl Component for AppState {
                 }
                 self.start_pending(context);
             }
-            Msg::OpenSettings => self.show_settings = true,
+            Msg::OpenSettings => {
+                self.draft = self.settings.clone();
+                self.settings_note.clear();
+                self.show_settings = true;
+            }
             Msg::CloseSettings(saved) => {
                 if saved {
-                    config::save(&self.settings);
+                    if let Err(err) = config::save(&self.draft) {
+                        self.settings_note = err;
+                        return;
+                    }
+                    self.settings = self.draft.clone();
                     self.apply_proxy();
                     self.start_pending(context);
                 }
                 self.show_settings = false;
             }
-            Msg::SetDir(dir) => self.settings.download_dir = dir,
+            Msg::SetDir(dir) => self.draft.download_dir = dir,
             Msg::SetConns(value) => {
                 if let Some(value) = value {
-                    self.settings.connections = value as usize;
+                    self.draft.connections = value as usize;
                 }
             }
             Msg::SetMaxTasks(value) => {
                 if let Some(value) = value {
-                    self.settings.max_tasks = value as usize;
+                    self.draft.max_tasks = value as usize;
                 }
             }
-            Msg::SetProxy(enabled) => self.settings.use_system_proxy = enabled,
+            Msg::SetProxy(enabled) => self.draft.use_system_proxy = enabled,
             Msg::CloseChangelog => self.changelog = None,
         }
     }
@@ -851,7 +948,7 @@ impl Component for AppState {
             .map(|index| {
                 let device = &self.devices[*index];
                 KeyedView::new(
-                    format!("d{index}"),
+                    format!("d:{}", device.base),
                     TextBlock::new().text(format!("{}   ·   {}", device.name, device.base)),
                 )
                 
@@ -1025,25 +1122,40 @@ impl Component for AppState {
                 Border::new().grid_row(2).content(download_bar),
             ));
 
+        let age = self.updated.and_then(|time| time.elapsed().ok()).map(|d| match d.as_secs() {
+            0..60 => "刚刚更新".into(),
+            60..3600 => format!("{} 分钟前更新", d.as_secs() / 60),
+            3600..86400 => format!("{} 小时前更新", d.as_secs() / 3600),
+            n => format!("{} 天前更新", n / 86400),
+        }).unwrap_or_default();
+        let history_status = if self.history_pending > 0 {
+            "正在加载历史版本…".to_string()
+        } else if self.history_errors.is_empty() {
+            format!("{} 个版本", self.roms.len())
+        } else {
+            self.history_errors.join(" · ")
+        };
         let header = Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(12.0)
             .children((
-                Border::new().grid_column(0).content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(12.0)
-                        .children((
-                            TextBlock::new()
-                                .text("小米固件下载器")
-                                .font_size(24.0)
-                                .font_weight(FontWeight::BOLD),
-                            TextBlock::new().text(self.status.clone()).font_size(12.0),
-                        )),
-                ),
-                Border::new().grid_column(2).content(
-                    Button::new()
-                        .on_click(context.callback(|_: ()| Msg::OpenSettings))
-                        .content("设置"),
+                StackPanel::new().spacing(3.0).children((
+                    TextBlock::new().text("小米固件下载器").font_size(24.0).font_weight(FontWeight::BOLD),
+                    TextBlock::new().text(self.status.clone()).font_size(12.0).text_wrapping(TextWrapping::Wrap),
+                    TextBlock::new().text(if self.catalog_warning.is_empty() { history_status }
+                        else { format!("{} · {history_status}", self.catalog_warning) })
+                        .font_size(12.0).text_wrapping(TextWrapping::Wrap),
+                )),
+                Border::new().grid_column(1).content(
+                    StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                        TextBlock::new().text(age).font_size(12.0).vertical_alignment(VerticalAlignment::Center),
+                        Button::new().is_enabled(!self.loading)
+                            .on_click(context.callback(|_: ()| Msg::Refresh))
+                            .content(if self.loading { "刷新中…" } else { "刷新" }),
+                        Button::new().is_enabled(!self.loading && self.history_pending == 0 && !self.history_errors.is_empty())
+                            .on_click(context.callback(|_: ()| Msg::RetryHistory)).content("重试历史"),
+                        Button::new().on_click(context.callback(|_: ()| Msg::OpenSettings)).content("设置"),
+                    )),
                 ),
             ));
 
@@ -1158,26 +1270,27 @@ impl AppState {
                 .font_weight(FontWeight::BOLD),
             TextBlock::new().text("下载目录"),
             TextBox::new()
-                .text(self.settings.download_dir.clone())
+                .text(self.draft.download_dir.clone())
                 .on_text_changed(context.callback(Msg::SetDir)),
             TextBlock::new().text("每个任务的连接数（1–64）"),
             NumberBox::new()
-                .value(self.settings.connections as f64)
+                .value(self.draft.connections as f64)
                 .minimum(1.0)
                 .maximum(64.0)
                 .on_value_changed(context.callback(Msg::SetConns)),
             TextBlock::new().text("同时下载的任务数（1–5）"),
             NumberBox::new()
-                .value(self.settings.max_tasks as f64)
+                .value(self.draft.max_tasks as f64)
                 .minimum(1.0)
                 .maximum(5.0)
                 .on_value_changed(context.callback(Msg::SetMaxTasks)),
             CheckBox::new()
-                .is_checked(self.settings.use_system_proxy)
+                .is_checked(self.draft.use_system_proxy)
                 .on_is_checked_changed(context.callback(Msg::SetProxy))
                 .content("使用 Windows 系统代理（Clash / v2ray 等）"),
             TextBlock::new()
-                .text("小米 CDN 直连通常更快；只有在直连很慢时才建议打开")
+                .text(if self.settings_note.is_empty() { "清除缓存只移除目录和历史数据，保留固件与下载进度。" } else { &self.settings_note })
+                .text_wrapping(TextWrapping::Wrap)
                 .font_size(11.0)
                 .foreground(Brush::Solid(MUTED)),
             StackPanel::new()
@@ -1191,6 +1304,8 @@ impl AppState {
                     Button::new()
                         .on_click(context.callback(|_: ()| Msg::CloseSettings(false)))
                         .content("取消"),
+                    Button::new().is_enabled(!self.loading)
+                        .on_click(context.callback(|_: ()| Msg::ClearCache)).content("清除缓存"),
                 )),
         ));
 
@@ -1254,7 +1369,6 @@ impl AppState {
 
 /// 给 WinUI 窗口设置 exe 内嵌图标（任务栏 / 标题栏 / Alt-Tab）
 mod winicon {
-    use std::ffi::c_void;
 
     #[link(name = "user32")]
     unsafe extern "system" {
