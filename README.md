@@ -1,10 +1,15 @@
-# 小米固件下载器
+# 拾包鸢 KiteSift
 
-在 Windows 上查找和下载小米、Redmi、POCO 的 MIUI 与 HyperOS 固件。按机型名称或代号搜索，用地区和刷机方式筛选版本。支持官方 CDN 测速、断点续传和 MD5 校验。
+拾包鸢是一款独立开发的 Windows 第三方固件下载器，与小米集团无隶属或授权关系。可查找和下载小米、Redmi、POCO 的 MIUI 与 HyperOS 固件。按机型名称或代号搜索，用地区和刷机方式筛选版本。支持官方 CDN 测速、断点续传和 MD5 校验。
 
-MiFirmware Downloader is a Rust and WinUI 3 app for browsing and downloading Xiaomi, Redmi, and POCO ROMs on Windows. Filter MIUI and HyperOS releases by device, region, or package type.
+KiteSift is an independent, unofficial Windows app built with Rust and WinUI 3 for browsing and downloading Xiaomi, Redmi, and POCO ROMs on Windows. Filter MIUI and HyperOS releases by device, region, or package type.
 
-![小米固件下载器的 Windows 界面，显示机型列表、固件版本和下载任务](docs/screenshot.png)
+<details>
+<summary>查看更名前的界面截图</summary>
+
+![旧版 Windows 界面，显示机型列表、固件版本和下载任务](docs/screenshot.png)
+
+</details>
 
 ## 功能
 
@@ -15,7 +20,9 @@ MiFirmware Downloader is a Rust and WinUI 3 app for browsing and downloading Xia
 
 ## 下载与运行
 
-从 [Releases](../../releases) 下载 `MiFirmware-Downloader.exe`，双击运行。选择机型后核对地区和卡刷或线刷类型，再点「下载所选固件」。
+从 [Releases](../../releases) 下载对应版本的程序，双击运行。v0.3.1 起使用文件名 `KiteSift.exe`，旧版文件名为 `MiFirmware-Downloader.exe`。选择机型后核对地区和卡刷或线刷类型，再点「下载所选固件」。
+
+从 v0.3.0 升级时，请先暂停任务并退出旧版，将 `KiteSift.exe` 放入原程序目录，保留 `config.json`、`tasks.json` 和原下载目录中的临时文件，避免新旧程序同时运行。
 
 需要系统已安装 **Windows App SDK 运行时**（Windows 11 一般自带；也可装
 `Microsoft.WindowsAppRuntime.1.7` 及以上）。
@@ -44,9 +51,9 @@ MiFirmware Downloader is a Rust and WinUI 3 app for browsing and downloading Xia
 需要 Rust 1.95+ 与 MSVC 工具链（`rustc`/`cargo` + Windows SDK 的 `rc.exe`）。
 
 ```bash
-cargo test --locked --bin mifw_winui
+cargo test --locked --bin kitesift
 cargo build --locked --release
-# 产物：target/release/mifw_winui.exe
+# 产物：target/release/kitesift.exe
 ```
 
 GitHub Actions 会在 Windows 上运行回归测试、构建并上传可执行文件。
@@ -93,6 +100,11 @@ tools/gen_icon.py  图标生成脚本（Pillow）
 [MIT](LICENSE)
 
 ## 更新日志
+
+### v0.3.1
+
+- 软件更名为「拾包鸢 KiteSift」，主界面标明第三方工具身份，发布文件名改为 `KiteSift.exe`。
+- 保留原有设置、任务列表、缓存和续传文件格式。
 
 ### v0.3.0
 

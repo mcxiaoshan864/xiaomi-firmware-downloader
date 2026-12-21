@@ -20,6 +20,9 @@ use config::Settings;
 use download::{Outcome, Progress};
 use windows_reactor::*;
 
+const APP_NAME: &str = "拾包鸢 KiteSift";
+const WINDOW_TITLE: &str = concat!("拾包鸢 KiteSift · 固件下载器 v", env!("CARGO_PKG_VERSION"));
+
 const CARD: Color = Color::argb(26, 255, 255, 255);
 const SHADE: Color = Color::argb(140, 0, 0, 0);
 const MUTED: Color = Color::argb(170, 255, 255, 255);
@@ -1015,7 +1018,7 @@ impl Component for AppState {
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
-        context.window_title(concat!("小米固件下载器 v", env!("CARGO_PKG_VERSION")));
+        context.window_title(WINDOW_TITLE);
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(WindowBackdrop::Mica)
@@ -1220,7 +1223,11 @@ impl Component for AppState {
             .column_spacing(12.0)
             .children((
                 StackPanel::new().spacing(3.0).children((
-                    TextBlock::new().text("小米固件下载器").font_size(24.0).font_weight(FontWeight::BOLD),
+                    StackPanel::new().orientation(Orientation::Horizontal).spacing(12.0).children((
+                        TextBlock::new().text(APP_NAME).font_size(24.0).font_weight(FontWeight::BOLD),
+                        TextBlock::new().text("第三方固件下载器 · 非官方").font_size(12.0)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )),
                     TextBlock::new().text(self.status.clone()).font_size(12.0).text_wrapping(TextWrapping::Wrap),
                     TextBlock::new().text(if self.catalog_warning.is_empty() { history_status }
                         else { format!("{} · {history_status}", self.catalog_warning) })
@@ -1475,7 +1482,7 @@ mod winicon {
     const ICON_BIG: usize = 1;
 
     pub fn apply() {
-        let title: Vec<u16> = "小米固件下载器\0".encode_utf16().collect();
+        let title: Vec<u16> = super::WINDOW_TITLE.encode_utf16().chain(std::iter::once(0)).collect();
         for _ in 0..60 {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };

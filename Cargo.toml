@@ -1,6 +1,6 @@
 [package]
-name = "mifw_winui"
-version = "0.3.0"
+name = "kitesift"
+version = "0.3.1"
 edition = "2024"
 
 [build-dependencies]
