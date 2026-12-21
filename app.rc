@@ -1,1 +1,29 @@
 1 ICON "app.ico"
+
+#define KS_STRINGIFY_IMPL(x) #x
+#define KS_STRINGIFY(x) KS_STRINGIFY_IMPL(x)
+#define KS_VERSION KS_STRINGIFY(KS_MAJOR.KS_MINOR.KS_PATCH)
+
+1 VERSIONINFO
+FILEVERSION KS_MAJOR,KS_MINOR,KS_PATCH,0
+PRODUCTVERSION KS_MAJOR,KS_MINOR,KS_PATCH,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "KiteSift Firmware Downloader"
+            VALUE "FileVersion", KS_VERSION
+            VALUE "InternalName", "KiteSift"
+            VALUE "OriginalFilename", "KiteSift.exe"
+            VALUE "ProductName", "KiteSift"
+            VALUE "ProductVersion", KS_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -38,13 +38,13 @@ pub fn config_path() -> PathBuf {
     exe_dir().join("config.json")
 }
 
-/// 默认下载到剩余空间最大的非系统盘（优先 D 盘）
+/// 新安装优先使用 D 盘。已保存的下载目录继续由 config.json 指定。
 pub fn default_download_dir() -> String {
     if std::path::Path::new("D:\\").exists() {
-        return "D:\\XiaomiFirmware".to_string();
+        return "D:\\KiteSift".to_string();
     }
     let home = std::env::var("USERPROFILE").unwrap_or_default();
-    format!("{home}\\Downloads\\XiaomiFirmware")
+    format!("{home}\\Downloads\\KiteSift")
 }
 
 pub fn load() -> Settings {

@@ -682,7 +682,7 @@ impl Component for AppState {
                 self.catalog_warning = data.warnings.join(" · ");
                 self.loading = false;
                 #[cfg(debug_assertions)]
-                if std::env::var("MIFW_SETTINGS").is_ok()
+                if std::env::var("KITESIFT_SETTINGS").is_ok()
                     || std::env::args().any(|arg| arg == "--settings")
                 {
                     self.show_settings = true;
@@ -696,7 +696,7 @@ impl Component for AppState {
                 }
                 self.category_labels = labels;
                 #[cfg(debug_assertions)]
-                if let Ok(name) = std::env::var("MIFW_CAT") {
+                if let Ok(name) = std::env::var("KITESIFT_CAT") {
                     if let Some(index) = CATEGORIES.iter().position(|c| *c == name) {
                         self.category = index + 1;
                     }
@@ -727,7 +727,7 @@ impl Component for AppState {
                         self.spawn_history(if mode == Mode::Force { Mode::Force } else { Mode::Normal }, context);
                     }
                     #[cfg(debug_assertions)]
-                    if std::env::var("MIFW_AUTODL").is_ok() {
+                    if std::env::var("KITESIFT_AUTODL").is_ok() {
                         if let Some(position) = self.rom_view.first().copied() {
                             self.rom_key = Some(self.roms[position].key());
                             self.queue_task(context);
@@ -822,7 +822,7 @@ impl Component for AppState {
                     Msg::Tick
                 }));
                 #[cfg(debug_assertions)]
-                if std::env::var("MIFW_AUTODL2").is_ok()
+                if std::env::var("KITESIFT_AUTODL2").is_ok()
                     && self.tasks.is_empty()
                     && self.roms.len() > 40
                 {

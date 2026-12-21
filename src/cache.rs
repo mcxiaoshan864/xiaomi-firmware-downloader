@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn cancelled_fetch_never_publishes_late_data() {
-        let path = std::env::temp_dir().join(format!("mifw-cancel-{}.xml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kitesift-cancel-{}.xml", std::process::id()));
         let cancelled = std::cell::Cell::new(false);
         let result = read(
             &path,
@@ -144,7 +144,7 @@ mod tests {
     #[test]
     fn refresh_fallback_and_selective_clear() {
         let dir = std::env::temp_dir().join(format!(
-            "mifw-cache-{}-{:?}",
+            "kitesift-cache-{}-{:?}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

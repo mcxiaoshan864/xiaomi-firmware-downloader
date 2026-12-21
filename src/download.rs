@@ -947,7 +947,7 @@ mod tests {
                 conn.write_all(&data[start..=last]).unwrap();
             }
         });
-        let dir = std::env::temp_dir().join(format!("mifw-local-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kitesift-local-{}", std::process::id()));
         let path = dir.join("test.zip");
         let target = Target::claim(&path).unwrap();
         let mut file = File::create(&target.part).unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let folder = std::env::temp_dir().join(format!("mifw-{}-{nonce}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("kitesift-{}-{nonce}", std::process::id()));
         let path = folder.join("firmware.zip");
         let target = Target::claim(&path).unwrap();
         assert!(Target::claim(&path).is_err());

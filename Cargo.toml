@@ -2,6 +2,9 @@
 name = "kitesift"
 version = "0.3.1"
 edition = "2024"
+description = "拾包鸢 KiteSift · 适用于 Windows 的第三方固件下载器"
+license = "MIT"
+repository = "https://github.com/mcxiaoshan864/KiteSift"
 
 [build-dependencies]
 embed-resource = "3"

@@ -4,13 +4,6 @@
 
 KiteSift is an independent, unofficial Windows app built with Rust and WinUI 3 for browsing and downloading Xiaomi, Redmi, and POCO ROMs on Windows. Filter MIUI and HyperOS releases by device, region, or package type.
 
-<details>
-<summary>查看更名前的界面截图</summary>
-
-![旧版 Windows 界面，显示机型列表、固件版本和下载任务](docs/screenshot.png)
-
-</details>
-
 ## 功能
 
 - **机型与版本** · 支持机型分类和代号搜索，按地区、卡刷、线刷或版本号寻找固件。最新版本与历史版本由 XiaomiFirmwareUpdater 和 XiaomiROM 提供。
@@ -20,14 +13,14 @@ KiteSift is an independent, unofficial Windows app built with Rust and WinUI 3 f
 
 ## 下载与运行
 
-从 [Releases](../../releases) 下载对应版本的程序，双击运行。v0.3.1 起使用文件名 `KiteSift.exe`，旧版文件名为 `MiFirmware-Downloader.exe`。选择机型后核对地区和卡刷或线刷类型，再点「下载所选固件」。
+从 [Releases](../../releases) 下载对应版本的程序，双击运行。v0.3.1 起，程序文件名为 `KiteSift.exe`。选择机型后核对地区和卡刷或线刷类型，再点「下载所选固件」。
 
 从 v0.3.0 升级时，请先暂停任务并退出旧版，将 `KiteSift.exe` 放入原程序目录，保留 `config.json`、`tasks.json` 和原下载目录中的临时文件，避免新旧程序同时运行。
 
 需要系统已安装 **Windows App SDK 运行时**（Windows 11 一般自带；也可装
 `Microsoft.WindowsAppRuntime.1.7` 及以上）。
 
-默认优先保存到 `D:\XiaomiFirmware`。没有 D 盘时，保存到用户的「下载」文件夹下的 `XiaomiFirmware`。
+首次使用时，固件默认保存到 `D:\KiteSift`。没有 D 盘时，保存到用户「下载」文件夹下的 `KiteSift`。升级会沿用已保存的目录，已有任务仍使用各自的原始目录。
 
 ## 下载管理
 
