@@ -17,8 +17,7 @@ KiteSift is an independent, unofficial Windows app built with Rust and WinUI 3 f
 
 从 v0.3.0 升级时，请先暂停任务并退出旧版，将 `KiteSift.exe` 放入原程序目录，保留 `config.json`、`tasks.json` 和原下载目录中的临时文件，避免新旧程序同时运行。
 
-需要系统已安装 **Windows App SDK 运行时**（Windows 11 一般自带；也可装
-`Microsoft.WindowsAppRuntime.1.7` 及以上）。
+v0.3.1 的 Windows x64 版需要 **Windows App Runtime 2.x**（对应 Windows App SDK 2.4.0）。仅安装 1.7 版无法满足运行要求。若启动时提示缺少运行时，请前往 [微软官方下载页面](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)，选择 2.4.0 对应的 `Installer (x64)`，安装后重新打开 KiteSift。
 
 首次使用时，固件默认保存到 `D:\KiteSift`。没有 D 盘时，保存到用户「下载」文件夹下的 `KiteSift`。升级会沿用已保存的目录，已有任务仍使用各自的原始目录。
 
